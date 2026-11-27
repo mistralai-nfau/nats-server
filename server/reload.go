@@ -438,8 +438,8 @@ func (c *clusterOption) Apply(s *Server) {
 	// TODO: support enabling/disabling clustering.
 	s.mu.Lock()
 	tlsRequired := c.newValue.TLSConfig != nil
-	s.routeInfo.TLSRequired = tlsRequired
-	s.routeInfo.TLSVerify = tlsRequired
+	s.routeInfo.TLSRequired = tlsRequired && !c.newValue.AllowNonTLS
+	s.routeInfo.TLSVerify = tlsRequired && !c.newValue.AllowNonTLS
 	s.routeInfo.AuthRequired = c.newValue.Username != ""
 	if c.newValue.NoAdvertise {
 		s.routeInfo.ClientConnectURLs = nil
@@ -476,6 +476,17 @@ func (c *clusterOption) Apply(s *Server) {
 				// Simply change the compression writer
 				r.out.cw = s2.NewWriter(nil, s2WriterOptions(newMode)...)
 				r.route.compression = newMode
+			}
+			r.mu.Unlock()
+		})
+	}
+	// If TLS is now required for every route, close the routes that do not
+	// use TLS. They will reconnect with TLS.
+	if tlsRequired && !c.newValue.AllowNonTLS {
+		s.forEachRoute(func(r *client) {
+			r.mu.Lock()
+			if _, isTLS := r.nc.(*tls.Conn); !isTLS && r.nc != nil && !slices.Contains(routes, r) {
+				routes = append(routes, r)
 			}
 			r.mu.Unlock()
 		})

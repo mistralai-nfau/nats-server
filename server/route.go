@@ -146,10 +146,15 @@ const (
 
 // Can be changed for tests
 var (
-	routeConnectDelay    = DEFAULT_ROUTE_CONNECT
-	routeConnectMaxDelay = DEFAULT_ROUTE_CONNECT_MAX
-	routeReconnectDelay  = DEFAULT_ROUTE_RECONNECT
-	routeMaxPingInterval = defaultRouteMaxPingInterval
+	// When a server allows both TLS and non-TLS routes, this is how long it
+	// waits, after soliciting a route, for the remote to send its INFO.
+	// A server without TLS sends it right away, while a TLS server waits
+	// for the TLS handshake.
+	routeMixedTLSDetectDelay = 250 * time.Millisecond
+	routeConnectDelay        = DEFAULT_ROUTE_CONNECT
+	routeConnectMaxDelay     = DEFAULT_ROUTE_CONNECT_MAX
+	routeReconnectDelay      = DEFAULT_ROUTE_RECONNECT
+	routeMaxPingInterval     = defaultRouteMaxPingInterval
 )
 
 // removeReplySub is called when we trip the max on remoteReply subs.
@@ -1995,7 +2000,6 @@ func (s *Server) createRoute(conn net.Conn, rURL *url.URL, rtype RouteType, goss
 		infoJSON = s.generateRouteInitialInfoJSON(accName, opts.Cluster.Compression.Mode, 0, gossipMode)
 	}
 	authRequired := s.routeInfo.AuthRequired
-	tlsRequired := s.routeInfo.TLSRequired
 	clusterName := s.info.Cluster
 	tlsName := s.routeTLSName
 	s.mu.Unlock()
@@ -2015,7 +2019,25 @@ func (s *Server) createRoute(conn net.Conn, rURL *url.URL, rtype RouteType, goss
 		c.flags.set(expectConnect)
 	}
 
-	// Check for TLS
+	// Check for TLS. If the server also allows non-TLS routes, find out
+	// what the remote supports.
+	tlsRequired := opts.Cluster.TLSConfig != nil
+	var pre []byte
+	if tlsRequired && opts.Cluster.AllowNonTLS {
+		var ok bool
+		if tlsRequired, pre, ok = c.routeDetectTLS(didSolicit, opts.Cluster.TLSTimeout); !ok {
+			c.mu.Unlock()
+			c.closeConnection(TLSHandshakeError)
+			return nil
+		}
+		if tlsRequired && len(pre) > 0 {
+			c.nc = &tlsMixConn{c.nc, bytes.NewBuffer(pre)}
+			pre = nil
+		}
+		if !tlsRequired {
+			c.Debugf("Route connection is not using TLS")
+		}
+	}
 	if tlsRequired {
 		tlsConfig := opts.Cluster.TLSConfig
 		if didSolicit {
@@ -2085,7 +2107,7 @@ func (s *Server) createRoute(conn net.Conn, rURL *url.URL, rtype RouteType, goss
 	}
 
 	// Spin up the read loop.
-	s.startGoRoutine(func() { c.readLoop(nil) })
+	s.startGoRoutine(func() { c.readLoop(pre) })
 
 	// Spin up the write loop.
 	wld := opts.Cluster.writeLoopDelay
@@ -2097,9 +2119,9 @@ func (s *Server) createRoute(conn net.Conn, rURL *url.URL, rtype RouteType, goss
 		c.writeLoop()
 	})
 
-	if tlsRequired {
+	if tlsConn, ok := c.nc.(*tls.Conn); ok {
 		c.Debugf("TLS handshake complete")
-		cs := c.nc.(*tls.Conn).ConnectionState()
+		cs := tlsConn.ConnectionState()
 		c.Debugf("TLS version %s, cipher suite %s", tlsVersion(cs.Version), tls.CipherSuiteName(cs.CipherSuite))
 	}
 
@@ -2788,7 +2810,7 @@ func (s *Server) startRouteAcceptLoop() {
 		net.JoinHostPort(opts.Cluster.Host, strconv.Itoa(l.Addr().(*net.TCPAddr).Port)))
 
 	// Check for TLSConfig
-	tlsReq := opts.Cluster.TLSConfig != nil
+	tlsReq := opts.Cluster.TLSConfig != nil && !opts.Cluster.AllowNonTLS
 	info := Info{
 		ID:           s.info.ID,
 		Name:         s.info.Name,
@@ -3039,6 +3061,42 @@ func (s *Server) connectToRoute(rURL *url.URL, rtype RouteType, firstConnect boo
 		s.createRoute(conn, rURL, rtype, gossipMode, accName)
 		return
 	}
+}
+
+// routeDetectTLS is used when a server allows both TLS and non-TLS routes.
+// It returns whether TLS should be used for this route connection, the
+// bytes already read from the connection, which must be replayed, and
+// false if the connection failed.
+//
+// The accepting side sniffs the first byte, like client connections do
+// with allow_non_tls. The soliciting side waits a bit for the remote to
+// send its INFO. A server without TLS sends it right away. A server with
+// TLS, mixed or not, sends nothing until the handshake, so we then do the
+// TLS handshake.
+//
+// Client lock is held on entry and on return, but released during reads.
+func (c *client) routeDetectTLS(didSolicit bool, tlsTimeout float64) (bool, []byte, bool) {
+	if !didSolicit {
+		pre, isTLS := c.sniffTLS(1, secondsToDuration(tlsTimeout))
+		return isTLS, pre, len(pre) > 0
+	}
+
+	nc := c.nc
+	c.mu.Unlock()
+	defer c.mu.Lock()
+
+	pre := make([]byte, 64)
+	_ = nc.SetReadDeadline(time.Now().Add(routeMixedTLSDetectDelay))
+	n, err := nc.Read(pre)
+	_ = nc.SetReadDeadline(time.Time{})
+	if n > 0 {
+		// The remote spoke first, so it does not use TLS.
+		return false, pre[:n], true
+	}
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		return true, nil, true
+	}
+	return false, nil, false
 }
 
 func (c *client) isSolicitedRoute() bool {

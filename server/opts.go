@@ -75,6 +75,7 @@ type ClusterOpts struct {
 	TLSMap            bool               `json:"-"`
 	TLSCheckKnownURLs bool               `json:"-"`
 	TLSPinnedCerts    PinnedCertSet      `json:"-"`
+	AllowNonTLS       bool               `json:"-"`
 	ListenStr         string             `json:"-"`
 	Advertise         string             `json:"-"`
 	NoAdvertise       bool               `json:"-"`
@@ -2152,6 +2153,8 @@ func parseCluster(v any, opts *Options, errors *[]error, warnings *[]error) erro
 			opts.Cluster.TLSPinnedCerts = tlsopts.PinnedCerts
 			opts.Cluster.TLSCheckKnownURLs = tlsopts.TLSCheckKnownURLs
 			opts.Cluster.tlsConfigOpts = tlsopts
+		case "allow_non_tls":
+			opts.Cluster.AllowNonTLS = mv.(bool)
 		case "cluster_advertise", "advertise":
 			opts.Cluster.Advertise = mv.(string)
 		case "no_advertise":

@@ -6083,3 +6083,297 @@ func TestRouteCompressionReconnectAfterWriteError(t *testing.T) {
 		})
 	}
 }
+
+func routeMixedTLSConf(t *testing.T, mode string, routePort int) string {
+	t.Helper()
+	var tlsBlock string
+	switch mode {
+	case "plain":
+	case "mixed", "tls":
+		allow := _EMPTY_
+		if mode == "mixed" {
+			allow = "allow_non_tls: true"
+		}
+		tlsBlock = fmt.Sprintf(`
+			%s
+			tls {
+				cert_file: '../test/configs/certs/server-cert.pem'
+				key_file: '../test/configs/certs/server-key.pem'
+				ca_file: '../test/configs/certs/ca.pem'
+				timeout: 2
+			}`, allow)
+	default:
+		t.Fatalf("unknown mode %q", mode)
+	}
+	routes := _EMPTY_
+	if routePort > 0 {
+		routes = fmt.Sprintf(`routes: ["nats://127.0.0.1:%d"]`, routePort)
+	}
+	return fmt.Sprintf(`
+		listen: "127.0.0.1:-1"
+		server_name: "S-%s-%d"
+		cluster {
+			name: "mixed"
+			listen: "127.0.0.1:-1"
+			pool_size: -1
+			%s
+			%s
+		}
+	`, mode, routePort, routes, tlsBlock)
+}
+
+func routeUsesTLS(t *testing.T, s *Server) []bool {
+	t.Helper()
+	var res []bool
+	s.mu.RLock()
+	s.forEachRoute(func(r *client) {
+		r.mu.Lock()
+		_, ok := r.nc.(*tls.Conn)
+		r.mu.Unlock()
+		res = append(res, ok)
+	})
+	s.mu.RUnlock()
+	return res
+}
+
+func checkRoutesTLS(t *testing.T, s *Server, expected bool) {
+	t.Helper()
+	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+		for _, isTLS := range routeUsesTLS(t, s) {
+			if isTLS != expected {
+				return fmt.Errorf("route TLS is %v, expected %v", isTLS, expected)
+			}
+		}
+		return nil
+	})
+}
+
+func checkRouteTraffic(t *testing.T, a, b *Server) {
+	t.Helper()
+	nca := natsConnect(t, a.ClientURL())
+	defer nca.Close()
+	ncb := natsConnect(t, b.ClientURL())
+	defer ncb.Close()
+	sub := natsSubSync(t, nca, "mixed.tls")
+	natsFlush(t, nca)
+	checkSubInterest(t, b, globalAccountName, "mixed.tls", 2*time.Second)
+	natsPub(t, ncb, "mixed.tls", []byte("hello"))
+	natsNexMsg(t, sub, 2*time.Second)
+}
+
+func TestRouteMixedTLSPairs(t *testing.T) {
+	for _, test := range []struct {
+		accept  string
+		solicit string
+		useTLS  bool
+	}{
+		{"mixed", "plain", false},
+		{"plain", "mixed", false},
+		{"mixed", "tls", true},
+		{"tls", "mixed", true},
+		{"mixed", "mixed", true},
+	} {
+		t.Run(test.accept+"_accepts_"+test.solicit, func(t *testing.T) {
+			acceptConf := createConfFile(t, []byte(routeMixedTLSConf(t, test.accept, 0)))
+			s1, o1 := RunServerWithConfig(acceptConf)
+			defer s1.Shutdown()
+
+			solicitConf := createConfFile(t, []byte(routeMixedTLSConf(t, test.solicit, o1.Cluster.Port)))
+			s2, _ := RunServerWithConfig(solicitConf)
+			defer s2.Shutdown()
+
+			checkClusterFormed(t, s1, s2)
+			checkRoutesTLS(t, s1, test.useTLS)
+			checkRoutesTLS(t, s2, test.useTLS)
+			checkRouteTraffic(t, s1, s2)
+		})
+	}
+}
+
+func TestRouteMixedTLSStrictStillRejectsPlain(t *testing.T) {
+	acceptConf := createConfFile(t, []byte(routeMixedTLSConf(t, "tls", 0)))
+	s1, o1 := RunServerWithConfig(acceptConf)
+	defer s1.Shutdown()
+
+	solicitConf := createConfFile(t, []byte(routeMixedTLSConf(t, "plain", o1.Cluster.Port)))
+	s2, _ := RunServerWithConfig(solicitConf)
+	defer s2.Shutdown()
+
+	time.Sleep(500 * time.Millisecond)
+	checkNumRoutes(t, s1, 0)
+	checkNumRoutes(t, s2, 0)
+}
+
+func TestRouteMixedTLSRequiresTLS(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		listen: "127.0.0.1:-1"
+		cluster {
+			name: "mixed"
+			listen: "127.0.0.1:-1"
+			allow_non_tls: true
+		}
+	`))
+	opts, err := ProcessConfigFile(conf)
+	require_NoError(t, err)
+	err = validateOptions(opts)
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "allow_non_tls requires tls")
+}
+
+// Rolling migration of a 3 node cluster from plain routes to TLS routes,
+// one server at a time, without ever losing the cluster:
+// plain -> mixed (rolling restart) -> tls (rolling config reload).
+func TestRouteMixedTLSRollingMigration(t *testing.T) {
+	for _, poolSize := range []int{-1, 3} {
+		t.Run(fmt.Sprintf("pool_size_%d", poolSize), func(t *testing.T) {
+			testRouteMixedTLSRollingMigration(t, poolSize)
+		})
+	}
+}
+
+func testRouteMixedTLSRollingMigration(t *testing.T, poolSize int) {
+	testRouteMixedTLSRollingMigrationEx(t, poolSize, false)
+}
+
+// Same migration with an R3 JetStream stream. Each step keeps two nodes
+// connected, so the stream keeps its quorum and no acked message is lost.
+func TestRouteMixedTLSRollingMigrationJetStream(t *testing.T) {
+	testRouteMixedTLSRollingMigrationEx(t, 3, true)
+}
+
+func testRouteMixedTLSRollingMigrationEx(t *testing.T, poolSize int, withJS bool) {
+	var ports [3]int
+	for i := range ports {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require_NoError(t, err)
+		ports[i] = l.Addr().(*net.TCPAddr).Port
+		l.Close()
+	}
+	var storeDirs [3]string
+	for i := range storeDirs {
+		storeDirs[i] = t.TempDir()
+	}
+	nodeConf := func(i int, mode string) string {
+		var tlsBlock string
+		if mode != "plain" {
+			allow := _EMPTY_
+			if mode == "mixed" {
+				allow = "allow_non_tls: true"
+			}
+			tlsBlock = fmt.Sprintf(`
+				%s
+				tls {
+					cert_file: '../test/configs/certs/server-cert.pem'
+					key_file: '../test/configs/certs/server-key.pem'
+					ca_file: '../test/configs/certs/ca.pem'
+					timeout: 2
+				}`, allow)
+		}
+		js := _EMPTY_
+		if withJS {
+			js = fmt.Sprintf(`jetstream { store_dir: %q }`, storeDirs[i])
+		}
+		return fmt.Sprintf(`
+			listen: "127.0.0.1:-1"
+			server_name: "S%d"
+			%s
+			cluster {
+				name: "mixed"
+				listen: "127.0.0.1:%d"
+				pool_size: %d
+				routes: ["nats://127.0.0.1:%d", "nats://127.0.0.1:%d", "nats://127.0.0.1:%d"]
+				%s
+			}
+		`, i, js, ports[i], poolSize, ports[0], ports[1], ports[2], tlsBlock)
+	}
+
+	var confs [3]string
+	var servers [3]*Server
+	defer func() {
+		for _, s := range servers {
+			if s != nil {
+				s.Shutdown()
+			}
+		}
+	}()
+	for i := range servers {
+		confs[i] = createConfFile(t, []byte(nodeConf(i, "plain")))
+		servers[i], _ = RunServerWithConfig(confs[i])
+	}
+	checkClusterFormed(t, servers[:]...)
+
+	var acked uint64
+	publish := func(s *Server) {
+		t.Helper()
+		if !withJS {
+			return
+		}
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+		for range 10 {
+			checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
+				_, err := js.Publish("migr.data", []byte("x"))
+				return err
+			})
+			acked++
+		}
+	}
+	if withJS {
+		checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+			for _, s := range servers {
+				if !s.JetStreamIsCurrent() {
+					return fmt.Errorf("JetStream not current on %s", s)
+				}
+			}
+			return nil
+		})
+		nc, js := jsClientConnect(t, servers[0])
+		checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+			_, err := js.AddStream(&nats.StreamConfig{Name: "MIGR", Subjects: []string{"migr.>"}, Replicas: 3})
+			return err
+		})
+		nc.Close()
+	}
+	publish(servers[0])
+
+	// Step 1: rolling restart to mixed mode. The two other nodes stay up,
+	// and a mixed node talks to plain and mixed nodes alike.
+	for i := range servers {
+		servers[i].Shutdown()
+		servers[i].WaitForShutdown()
+		// The two nodes still up keep the quorum.
+		publish(servers[(i+1)%3])
+		require_NoError(t, os.WriteFile(confs[i], []byte(nodeConf(i, "mixed")), 0600))
+		servers[i], _ = RunServerWithConfig(confs[i])
+		checkClusterFormed(t, servers[:]...)
+		checkRouteTraffic(t, servers[0], servers[2])
+		publish(servers[i])
+	}
+
+	// Step 2: require TLS with a config reload, one node at a time.
+	// Plain routes to that node are closed and come back with TLS.
+	for i := range servers {
+		reloadUpdateConfig(t, servers[i], confs[i], nodeConf(i, "tls"))
+		checkClusterFormed(t, servers[:]...)
+		checkRouteTraffic(t, servers[0], servers[2])
+		publish(servers[i])
+	}
+	for _, s := range servers {
+		checkRoutesTLS(t, s, true)
+	}
+
+	if withJS {
+		for _, s := range servers {
+			checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+				mset, err := s.globalAccount().lookupStream("MIGR")
+				if err != nil {
+					return err
+				}
+				if n := mset.state().Msgs; n != acked {
+					return fmt.Errorf("%s has %d messages, expected %d", s, n, acked)
+				}
+				return nil
+			})
+		}
+	}
+}

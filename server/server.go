@@ -1127,6 +1127,14 @@ func validateCluster(o *Options) error {
 	if err := validatePinnedCerts(o.Cluster.TLSPinnedCerts); err != nil {
 		return fmt.Errorf("cluster: %v", err)
 	}
+	if o.Cluster.AllowNonTLS {
+		if o.Cluster.TLSConfig == nil {
+			return errors.New("cluster: allow_non_tls requires tls to be configured")
+		}
+		if o.Cluster.TLSMap || o.Cluster.TLSCheckKnownURLs {
+			return errors.New("cluster: allow_non_tls cannot be used with verify_and_map or verify_cert_and_check_known_urls")
+		}
+	}
 	// Check that cluster name if defined matches any gateway name.
 	// Note that we have already verified that the gateway name does not have spaces.
 	if o.Gateway.Name != _EMPTY_ && o.Gateway.Name != o.Cluster.Name {
@@ -3321,6 +3329,23 @@ func (c *tlsMixConn) Read(b []byte) (int, error) {
 	return c.Conn.Read(b)
 }
 
+// sniffTLS is used when a listener accepts both TLS and non-TLS connections.
+// It reads up to size bytes, waiting at most timeout, and reports whether
+// the remote is starting a TLS handshake: a TLS record starts with 0x16.
+// The bytes read must be replayed, for instance with tlsMixConn.
+// Client lock is held on entry and on return, but released during the read.
+func (c *client) sniffTLS(size int, timeout time.Duration) ([]byte, bool) {
+	pre := make([]byte, size)
+	nc := c.nc
+	c.mu.Unlock()
+	_ = nc.SetReadDeadline(time.Now().Add(timeout))
+	n, _ := io.ReadFull(nc, pre)
+	_ = nc.SetReadDeadline(time.Time{})
+	c.mu.Lock()
+	pre = pre[:n]
+	return pre, n > 0 && pre[0] == 0x16
+}
+
 func (s *Server) createClient(conn net.Conn) *client {
 	return s.createClientEx(conn, false)
 }
@@ -3510,15 +3535,8 @@ func (s *Server) createClientEx(conn net.Conn, inProcess bool) *client {
 	// connections.
 	sniffTLS := !tlsFirst && opts.TLSConfig != nil && (inProcess || opts.AllowNonTLS)
 	if !c.isClosed() && sniffTLS {
-		pre = make([]byte, 6) // Minimum 6 bytes for proxy proto in next step.
-		nc := c.nc
-		c.mu.Unlock()
-		_ = nc.SetReadDeadline(time.Now().Add(secondsToDuration(opts.TLSTimeout)))
-		n, _ := io.ReadFull(nc, pre[:])
-		_ = nc.SetReadDeadline(time.Time{})
-		c.mu.Lock()
-		pre = pre[:n]
-		tlsRequired = n > 0 && pre[0] == 0x16
+		// Minimum 6 bytes for proxy proto in next step.
+		pre, tlsRequired = c.sniffTLS(6, secondsToDuration(opts.TLSTimeout))
 	}
 
 	// Check for proxy protocol if enabled. The PROXY header is sent as
